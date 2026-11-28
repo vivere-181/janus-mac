@@ -266,32 +266,66 @@ final class SmsPlugin: NativePlugin {
     override class var incoming: [String] { ["kdeconnect.sms.messages", "kdeconnect.sms.attachment_file"] }
     override class var outgoing: [String] { ["kdeconnect.sms.request", "kdeconnect.sms.request_conversation", "kdeconnect.sms.request_conversations", "kdeconnect.sms.request_attachment"] }
     override class var deviceLevelMembers: Set<String> {
-        ["activeConversations", "requestAllConversationThreads", "requestConversation", "replyToConversation", "sendWithoutConversation"]
+        ["activeConversations", "requestAllConversationThreads", "requestConversation", "requestAttachment", "sendSMS"]
+    }
+
+    /// One MMS part. `path` is where the phone's full file was saved on this Mac, empty until it is requested.
+    private struct Attachment {
+        var partID: Int64, mime: String, thumbnail: String, unique: String, path: String
+
+        var value: DBusValue {
+            .structure([.int64(partID), .string(mime), .string(thumbnail), .string(unique), .string(path)])
+        }
     }
 
     private struct Message {
         var event: Int32, body: String, addresses: [String], date: Int64, type: Int32, read: Int32
         var thread: Int64, uid: Int32, subID: Int64
-        var attachments: [(Int64, String, String, String)]
+        var attachments: [Attachment]
 
         var value: DBusValue {
             .structure([.int32(event), .string(body), .array(element: "(s)", addresses.map { .structure([.string($0)]) }),
                         .int64(date), .int32(type), .int32(read), .int64(thread), .int32(uid), .int64(subID),
-                        .array(element: "(xsss)", attachments.map { .structure([.int64($0.0), .string($0.1), .string($0.2), .string($0.3)]) })])
+                        .array(element: "(xssss)", attachments.map { $0.value })])
         }
     }
 
     private var threads: [Int64: [Int32: Message]] = [:]
     private var awaiting: Set<Int64> = []
+    /// Attachments asked for and not yet received, so a redrawn bubble doesn't ask again on every pass.
+    private var requestedAttachments: Set<String> = []
 
     override func received(_ p: Packet) {
+        if p.type == "kdeconnect.sms.attachment_file" {
+            guard let name = p.string("filename"), !name.isEmpty, p.payloadSize != nil else { return }
+            let file = attachmentURL(name)
+            let partial = file.appendingPathExtension("part")
+            try? FileManager.default.removeItem(at: partial)
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.device.receivePayload(p, to: partial)
+                    try? FileManager.default.removeItem(at: file)
+                    try FileManager.default.moveItem(at: partial, to: file)
+                    self.engine.queue.async { self.savedAttachment(name, at: file) }
+                } catch {
+                    try? FileManager.default.removeItem(at: partial)
+                    self.engine.queue.async { _ = self.requestedAttachments.remove(name) }
+                    self.engine.log?("sms: receiving attachment \(name) failed: \(error)")
+                }
+            }
+            return
+        }
         guard p.type == "kdeconnect.sms.messages" else { return }
         var touched: Set<Int64> = []
         for m in p.body["messages"] as? [[String: Any]] ?? [] {
             guard let thread = num(m["thread_id"]), let uid = num(m["_id"]) else { continue }
             let addresses = (m["addresses"] as? [[String: Any]] ?? []).compactMap { $0["address"] as? String }
-            let atts = (m["attachments"] as? [[String: Any]] ?? []).map {
-                (num($0["part_id"]) ?? 0, $0["mime_type"] as? String ?? "", $0["encoded_thumbnail"] as? String ?? "", $0["unique_identifier"] as? String ?? "")
+            let atts = (m["attachments"] as? [[String: Any]] ?? []).map { a -> Attachment in
+                let unique = a["unique_identifier"] as? String ?? ""
+                return Attachment(partID: num(a["part_id"]) ?? 0, mime: a["mime_type"] as? String ?? "",
+                                  thumbnail: a["encoded_thumbnail"] as? String ?? "", unique: unique,
+                                  path: attachmentPath(unique) ?? "")
             }
             let read: Int32 = (m["read"] as? Bool).map { $0 ? 1 : 0 } ?? Int32(num(m["read"]) ?? 1)
             let msg = Message(event: Int32(num(m["event"]) ?? 1), body: m["body"] as? String ?? "", addresses: addresses,
@@ -323,22 +357,74 @@ final class SmsPlugin: NativePlugin {
             if start > 0, let oldest = threads[Int64(thread)]?.values.map(\.date).min() { p["rangeStartTimestamp"] = oldest }
             awaiting.insert(Int64(thread))
             send(p)
-        case "replyToConversation":
-            guard let thread = args.first?.int, let latest = threads[Int64(thread)]?.values.max(by: { $0.date < $1.date }) else { break }
-            sendSMS(to: latest.addresses, text: args.dropFirst().first?.string ?? "", subID: latest.subID)
-        case "sendWithoutConversation":
-            let addresses = args.first?.array?.compactMap { $0.unwrapped.array?.first?.string ?? $0.string } ?? []
-            sendSMS(to: addresses, text: args.dropFirst().first?.string ?? "", subID: -1)
+        case "requestAttachment":
+            guard let thread = args.first?.int, let partID = args.dropFirst().first?.int,
+                  let unique = args.dropFirst(2).first?.string, !unique.isEmpty else { break }
+            requestAttachment(thread: Int64(thread), partID: Int64(partID), unique: unique)
+        case "sendSMS":
+            // The app hands over KDE's own `kdeconnect.sms.request` body as JSON, so text and MMS parts share one path.
+            guard let json = args.first?.string, let data = json.data(using: .utf8),
+                  let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let addresses = body["addresses"] as? [[String: Any]], !addresses.isEmpty,
+                  (body["messageBody"] as? String) != nil || !((body["attachments"] as? [Any]) ?? []).isEmpty else { break }
+            send(Packet("kdeconnect.sms.request", body))
         default:
             return try super.call(sub: sub, interface: interface, member: member, args)
         }
         return []
     }
 
-    private func sendSMS(to addresses: [String], text: String, subID: Int64) {
-        var p = Packet("kdeconnect.sms.request", ["version": 2, "addresses": addresses.map { ["address": $0] }, "messageBody": text])
-        if subID >= 0 { p["subID"] = subID }
-        send(p)
+    private func requestAttachment(thread: Int64, partID: Int64, unique: String) {
+        if let path = attachmentPath(unique) {
+            // Already downloaded (this run or an earlier one): just tell the app where it is.
+            savedAttachment(unique, at: URL(fileURLWithPath: path))
+            return
+        }
+        guard requestedAttachments.insert(unique).inserted else { return }
+        send(Packet("kdeconnect.sms.request_attachment", ["part_id": partID, "unique_identifier": unique]))
+        // A phone that drops the reply gets another chance when the bubble is drawn again.
+        engine.queue.asyncAfter(deadline: .now() + 120) { [weak self] in _ = self?.requestedAttachments.remove(unique) }
+    }
+
+    private func savedAttachment(_ unique: String, at file: URL) {
+        _ = requestedAttachments.remove(unique)
+        var anyChanged = false
+        for thread in Array(threads.keys) {
+            guard var messages = threads[thread] else { continue }
+            var threadChanged = false
+            for uid in Array(messages.keys) {
+                guard var message = messages[uid],
+                      let index = message.attachments.firstIndex(where: { $0.unique == unique }) else { continue }
+                message.attachments[index].path = file.path
+                messages[uid] = message
+                emit("conversationUpdated", [.variant(message.value)], sub: nil)
+                threadChanged = true
+            }
+            if threadChanged {
+                threads[thread] = messages
+                anyChanged = true
+            }
+        }
+        if anyChanged { engine.log?("sms: attachment saved at \(file.path)") }
+        else { engine.log?("sms: attachment \(unique) arrived with no matching message") }
+    }
+
+    /// Where a part is kept: the app's cache, named by the phone's unique identifier (never trusted as a path).
+    private func attachmentURL(_ unique: String) -> URL {
+        let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Android", isDirectory: true)
+            .appendingPathComponent("SMS", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let base = (unique as NSString).lastPathComponent
+        let safe = (base.isEmpty || base == "." || base == "..") ? "attachment"
+            : base.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+        return directory.appendingPathComponent(safe)
+    }
+
+    private func attachmentPath(_ unique: String) -> String? {
+        guard !unique.isEmpty else { return nil }
+        let path = attachmentURL(unique).path
+        return FileManager.default.fileExists(atPath: path) ? path : nil
     }
 }
 
