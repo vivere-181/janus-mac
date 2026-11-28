@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import KDEConnectKit
 
 struct MessagesView: View {
@@ -60,6 +62,14 @@ struct MessagesView: View {
         .sheet(isPresented: Binding(get: { model.showCompose }, set: { model.showCompose = $0 })) {
             ComposeSheet(device: device, prefill: model.composePrefill)
         }
+        .alert("Message Not Sent", isPresented: Binding(
+            get: { device.messageError != nil },
+            set: { if !$0 { device.messageError = nil } }
+        )) {
+            Button("OK", role: .cancel) { device.messageError = nil }
+        } message: {
+            Text(device.messageError ?? "")
+        }
     }
 }
 
@@ -104,6 +114,8 @@ private struct ThreadView: View {
     let device: Device
     let thread: Int64
     @State private var draft = ""
+    @State private var pendingAttachments: [URL] = []
+    @State private var pickingAttachment = false
     @FocusState private var focused: Bool
 
     private var messages: [SMSMessage] {
@@ -161,33 +173,101 @@ private struct ThreadView: View {
     }
 
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            TextField("Text Message", text: $draft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...6)
-                .focused($focused)
-                .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(.background, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 17, style: .continuous).strokeBorder(.separator))
-                .onSubmit(send)
-            Button(action: send) {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 26))
-                    .foregroundStyle(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.secondary : .blue)
+        VStack(spacing: 6) {
+            if !pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(pendingAttachments, id: \.self) { url in
+                            HStack(spacing: 4) {
+                                if let image = ImageCache.file(url.path, points: 28) {
+                                    Image(nsImage: image).resizable().frame(width: 28, height: 28)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                Text(url.lastPathComponent).font(.caption).lineLimit(1)
+                                Button { pendingAttachments.removeAll { $0 == url } } label: {
+                                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 6).padding(.vertical, 4)
+                            .background(.quaternary, in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                }
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.return, modifiers: .command)
-            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            HStack(alignment: .bottom, spacing: 8) {
+                Button { pickingAttachment = true } label: {
+                    Image(systemName: "paperclip").font(.system(size: 17))
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 12).padding(.bottom, 9)
+                .help("Attach a photo")
+                TextField("Text Message", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...6)
+                    .focused($focused)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 17, style: .continuous).strokeBorder(.separator))
+                    .onSubmit(send)
+                Button(action: send) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 26))
+                        .foregroundStyle(canSend ? Color.blue : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!canSend)
+            }
+            .padding(.trailing, 12)
         }
-        .padding(12)
+        .padding(.vertical, 8)
         .background(.bar)
+        .fileImporter(isPresented: $pickingAttachment, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { pendingAttachments.append(contentsOf: urls) }
+        }
+    }
+
+    private var canSend: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
     }
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        device.sendMessage(text, thread: thread)
+        guard canSend else { return }
+        device.sendMessage(text, thread: thread, attachments: pendingAttachments)
         draft = ""
+        pendingAttachments = []
+    }
+}
+
+private struct AttachmentBubble: View {
+    let device: Device
+    let message: SMSMessage
+    let attachment: SMSMessage.Attachment
+
+    var body: some View {
+        Button(action: open) {
+            if let image = ImageCache.file(attachment.localPath, points: 440)
+                ?? ImageCache.data(attachment.thumbnail, points: 220) {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 440, maxHeight: 440)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                Label(attachment.mimeType.isEmpty ? "Attachment" : attachment.mimeType, systemImage: "paperclip")
+                    .font(.caption).padding(8)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        .buttonStyle(.plain)
+        .help(attachment.localPath == nil ? "Downloading…" : "Open photo")
+        .task { device.requestAttachment(attachment, thread: message.threadID) }
+    }
+
+    private func open() {
+        guard let path = attachment.localPath else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 }
 
@@ -204,15 +284,7 @@ private struct Bubble: View {
                     Text(device.contact(for: a)?.name ?? a).font(.caption2).foregroundStyle(.secondary).padding(.leading, 10)
                 }
                 ForEach(message.attachments) { att in
-                    if let img = ImageCache.data(att.thumbnail, points: 220) {
-                        Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: 220, maxHeight: 220)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    } else {
-                        Label(att.mimeType.isEmpty ? "Attachment" : att.mimeType, systemImage: "paperclip")
-                            .font(.caption).padding(8)
-                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-                    }
+                    AttachmentBubble(device: device, message: message, attachment: att)
                 }
                 if !message.body.isEmpty {
                     Text(message.body)
@@ -308,6 +380,8 @@ private struct ComposeSheet: View {
     var prefill = ""
     @Environment(\.dismiss) private var dismiss
     @State private var compose = ComposeModel()
+    @State private var attachments: [URL] = []
+    @State private var pickingAttachment = false
     @FocusState private var toFocused: Bool
 
     var body: some View {
@@ -370,20 +444,48 @@ private struct ComposeSheet: View {
                 .padding(6)
                 .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
 
+            if !attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(attachments, id: \.self) { url in
+                            HStack(spacing: 4) {
+                                if let image = ImageCache.file(url.path, points: 28) {
+                                    Image(nsImage: image).resizable().frame(width: 28, height: 28)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                Text(url.lastPathComponent).font(.caption).lineLimit(1)
+                                Button { attachments.removeAll { $0 == url } } label: {
+                                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 6).padding(.vertical, 4)
+                            .background(.quaternary, in: Capsule())
+                        }
+                    }
+                }
+            }
+
             HStack {
+                Button { pickingAttachment = true } label: { Image(systemName: "paperclip") }
+                    .buttonStyle(.plain)
+                    .help("Attach a photo")
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Send") {
-                    device.sendMessage(compose.text, to: compose.recipients.map(\.number))
+                    device.sendMessage(compose.text, to: compose.recipients.map(\.number), attachments: attachments)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: .command)
-                .disabled(compose.recipients.isEmpty || compose.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(compose.recipients.isEmpty || (compose.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty))
             }
         }
         .padding(20)
         .frame(width: 480)
+        .fileImporter(isPresented: $pickingAttachment, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { attachments.append(contentsOf: urls) }
+        }
         .onAppear {
             compose.query = prefill
             toFocused = true

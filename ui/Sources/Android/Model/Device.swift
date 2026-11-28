@@ -2,6 +2,7 @@ import JanusLink
 import AppKit
 import KDEConnectKit
 import Observation
+import UniformTypeIdentifiers
 
 struct MediaState: Equatable {
     var players: [String] = []
@@ -145,6 +146,8 @@ final class Device: Identifiable {
     var remoteKeyboardActive = false
     var received: [ReceivedItem] = []
     var lastError: String?
+    /// Why the last SMS/MMS send couldn't start (unreadable or too-large attachment); nil after a good send.
+    var messageError: String?
 
     /// Ringer mode, flashlight (reported by our phone app; nil until it reports).
     private var statusRequested = false
@@ -1005,13 +1008,61 @@ final class Device: Identifiable {
         perform(nil, "conversations", "requestConversation", [.int64(thread), .int32(Int32(have)), .int32(Int32(have + 60))])
     }
 
-    func sendMessage(_ text: String, thread: Int64) {
-        perform(nil, "conversations", "replyToConversation", [.int64(thread), .string(text), .array(element: "v", [])])
+    /// Asks the phone for an MMS part's full file. The engine remembers the answer and tells the app where it is.
+    func requestAttachment(_ attachment: SMSMessage.Attachment, thread: Int64) {
+        guard attachment.localPath == nil, !attachment.uniqueIdentifier.isEmpty else { return }
+        perform(nil, "conversations", "requestAttachment",
+                [.int64(thread), .int64(attachment.partID), .string(attachment.uniqueIdentifier)])
     }
 
-    func sendMessage(_ text: String, to numbers: [String]) {
-        let addrs = numbers.map { DBusValue.variant(.structure([.string($0)])) }
-        perform(nil, "conversations", "sendWithoutConversation", [.array(element: "v", addrs), .string(text), .array(element: "v", [])])
+    func sendMessage(_ text: String, thread: Int64, attachments: [URL] = []) {
+        guard let latest = threads[thread]?.values.max(by: { $0.date < $1.date }) else { return }
+        sendMessage(text, to: latest.addresses, subID: latest.subID, attachments: attachments)
+    }
+
+    func sendMessage(_ text: String, to numbers: [String], attachments: [URL] = []) {
+        sendMessage(text, to: numbers, subID: -1, attachments: attachments)
+    }
+
+    /// Text and, when given, photos/files as MMS parts. KDE's request carries them base64-encoded in the packet.
+    private func sendMessage(_ text: String, to numbers: [String], subID: Int64, attachments: [URL]) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !numbers.isEmpty, !text.isEmpty || !attachments.isEmpty else { return }
+        messageError = nil
+        Task.detached(priority: .userInitiated) {
+            var parts: [[String: String]] = []
+            var total = 0
+            for url in attachments {
+                guard let data = try? Data(contentsOf: url) else {
+                    await MainActor.run { self.messageError = "Couldn't read \(url.lastPathComponent)." }
+                    return
+                }
+                // The protocol puts the file in one JSON packet; keep well under the link's 32 MB line limit.
+                guard data.count <= 8 << 20, total + data.count <= 16 << 20 else {
+                    await MainActor.run {
+                        self.messageError = "\(url.lastPathComponent) is too large for a text message (8 MB each, 16 MB total)."
+                    }
+                    return
+                }
+                total += data.count
+                let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+                parts.append(["fileName": url.lastPathComponent, "mimeType": mime,
+                              "base64EncodedFile": data.base64EncodedString()])
+            }
+            var body: [String: Any] = [
+                "version": 2,
+                "addresses": numbers.map { ["address": $0] },
+                "messageBody": text,
+            ]
+            if !parts.isEmpty { body["attachments"] = parts }
+            if subID >= 0 { body["subID"] = subID }
+            guard let data = try? JSONSerialization.data(withJSONObject: body),
+                  let json = String(data: data, encoding: .utf8) else {
+                await MainActor.run { self.messageError = "Couldn't prepare the message." }
+                return
+            }
+            await MainActor.run { self.perform(nil, "conversations", "sendSMS", [.string(json)]) }
+        }
     }
 
     func loadContacts() {
