@@ -49,6 +49,12 @@ struct MessagesView: View {
         .searchable(text: $search, placement: .toolbar, prompt: "Search messages")
         .toolbar {
             ToolbarItem {
+                Button { Task { await device.syncMessages() } } label: {
+                    Label("Sync Messages", systemImage: "arrow.clockwise")
+                }
+                .help("Fetch new messages and refresh open conversations")
+            }
+            ToolbarItem {
                 Button { device.markAllRead() } label: { Label("Mark All as Read", systemImage: "envelope.open") }
                     .disabled(device.unreadCount == 0)
                     .help("Mark all conversations as read")
@@ -59,6 +65,10 @@ struct MessagesView: View {
         }
         .sheet(isPresented: Binding(get: { model.showCompose }, set: { model.showCompose = $0 })) {
             ComposeSheet(device: device, prefill: model.composePrefill)
+        }
+        .task {
+            // If the on-connect sync happened before the phone's SMS plugin was ready, don't sit on "Loading" forever.
+            if device.conversations.isEmpty { await device.refreshConversations(force: true) }
         }
     }
 }
@@ -152,7 +162,7 @@ private struct ThreadView: View {
             }
         }
         .onAppear {
-            device.loadThread(thread)
+            device.loadThread(thread, refresh: true)
             device.markRead(thread)
             focused = true
         }
