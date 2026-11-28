@@ -145,6 +145,10 @@ final class Device: Identifiable {
     var remoteKeyboardActive = false
     var received: [ReceivedItem] = []
     var lastError: String?
+    /// The phone came (back) online: pull conversations and refresh every open thread, not just the newest message.
+    @ObservationIgnored private var smsNeedsSync = false
+    @ObservationIgnored private var lastConversationsRefresh: Date = .distantPast
+    @ObservationIgnored private var lastThreadRefresh: [Int64: Date] = [:]
 
     /// Ringer mode, flashlight (reported by our phone app; nil until it reports).
     private var statusRequested = false
@@ -353,6 +357,7 @@ final class Device: Identifiable {
         announcedName = p["name"]?.string ?? announcedName
         name = DeviceNicknames.get(id) ?? announcedName
         isReachable = p["isReachable"]?.bool ?? false
+        if isReachable && !wasReachable { smsNeedsSync = true }
         if isReachable && (!wasReachable || connectedSince == nil) {
             connectedSince = .now
             // Notes: hello on every connection (the saved profile says whether this phone syncs them).
@@ -437,7 +442,11 @@ final class Device: Identifiable {
                 loadContacts()
                 perform("contacts", "contacts", "synchronizeRemoteWithLocal")
             }
-            if has("sms") { await refreshConversations() }
+        }
+        // A reconnect can happen without the plugin being reloaded; pull then too.
+        if isReachable, has("sms"), firstLoad || smsNeedsSync {
+            smsNeedsSync = false
+            await syncMessages()
         }
     }
 
@@ -976,10 +985,20 @@ final class Device: Identifiable {
 
     // MARK: Messages
 
-    func refreshConversations() async {
+    func refreshConversations(force: Bool = false) async {
+        let now = Date()
+        if !force, now.timeIntervalSince(lastConversationsRefresh) < 5 { return }
+        lastConversationsRefresh = now
         let list = (try? await call(nil, "conversations", "activeConversations").first?.array) ?? []
         for v in list { if let m = SMSMessage(v) { ingest(m) } }
         perform(nil, "conversations", "requestAllConversationThreads")
+    }
+
+    /// Pulls the conversation list and re-reads every thread already open, so a push packet lost while the Mac slept
+    /// is recovered from the phone's database instead of leaving a hole until the app restarts.
+    func syncMessages() async {
+        await refreshConversations(force: true)
+        for thread in Array(threads.keys) { loadThread(thread, refresh: true, force: true) }
     }
 
     func ingest(_ m: SMSMessage) {
@@ -996,13 +1015,23 @@ final class Device: Identifiable {
         if threads[m.threadID] != nil { threads[m.threadID]![m.uID] = m }
     }
 
-    func loadThread(_ thread: Int64, more: Bool = false) {
+    /// `more` loads older messages; `refresh` re-reads the newest page of a thread already open (on reconnect, or
+    /// when the user asks). KDE's protocol only pages backwards, so a refresh is the newest 60 merged over what we had.
+    func loadThread(_ thread: Int64, more: Bool = false, refresh: Bool = false, force: Bool = false) {
         let have = threads[thread]?.count ?? 0
         if threads[thread] == nil { threads[thread] = [:] }
         if let latest = conversations[thread] { threads[thread]![latest.uID] = latest }
-        guard more || have == 0 else { return }
+        if more {
+            // The user asked: always page further back.
+        } else if refresh {
+            if !force, Date().timeIntervalSince(lastThreadRefresh[thread] ?? .distantPast) < 10 { return }
+            lastThreadRefresh[thread] = .now
+        } else if have > 0 {
+            return
+        }
         loadingThreads.insert(thread)
-        perform(nil, "conversations", "requestConversation", [.int64(thread), .int32(Int32(have)), .int32(Int32(have + 60))])
+        perform(nil, "conversations", "requestConversation",
+                [.int64(thread), .int32(Int32(more ? have : 0)), .int32(Int32(more ? have + 60 : 60))])
     }
 
     func sendMessage(_ text: String, thread: Int64) {
